@@ -1,0 +1,1501 @@
+TIDECACHE: EFFICIENT HYBRID LLM SERVING WITH TRANSPARENT
+CACHE MANAGEMENT AND LAYER-WISE STREAMING
+Jinbin Luo 
+1 
+Xiaozhe Yao 
+2 
+Shang Yang 
+1 
+Zhijian Liu 
+3 
+Song Han 
+1 
+Qinghao Hu 
+1
+1
+Massachusetts Institute of Technology 
+2
+ETH Zurich 
+3
+University of California, San Diego
+ABSTRACT
+Hybrid architectures have become mainstream among open-weight language models. Their global-attention and
+bounded-state layers maintain heterogeneous caches whose demands vary with context length and concurrency.
+We present TideCache, a serving system on CPU–GPU superchips with three components for allocating GPU
+memory among caches and managing their residency across GPU and host memory. The Transparent Cache Pool
+redistributes physical pages among cache components behind fixed virtual addresses, preserving cache layouts
+and backend interfaces. The Cache Streamer uses computation intervals provided by bounded-state layers to
+prefetch the next global-attention layer’s prefix into GPU slots shared across global-attention layers, reducing
+GPU residency while overlapping layer-wise transfers with computation. Generated KV remains resident. The
+Request Scheduler selects resident or streamed execution and triggers capacity adjustments according to request
+size and queue state. Together, they let HBM released by streaming accommodate other cache components and
+additional requests. Implemented in SGLang and evaluated on GB300 and GH200 across seven model/platform
+configurations, TideCache completes up to 2.04× as many agent turns, reduces overall P50 per-token latency by
+20–59%, and improves agent P50 TTFT by 1.40–3.05× compared with SGLang with HiCache.
+1 INTRODUCTION
+Hybrid architectures have become mainstream among open-
+weight language models. Kimi K3 (Kimi Team, 2026),
+Ring-2.6 (Li et al., 2026), GLM-5.3-Flash (Z.ai, 2026),
+Qwen3.8 (Qwen Team, 2026) and GPT-OSS (OpenAI,
+2025) keep a global-attention layer only once every few
+layers and fill the rest with sliding-window attention or re-
+current layers such as Mamba, Gated DeltaNet and Kimi
+Delta Attention (Gu & Dao, 2024; Yang et al., 2025; Kimi
+Team, 2025). We refer to the latter as bounded-state layers,
+since their cache memory per request is bounded indepen-
+dently of context length. These models serve everyday chat,
+coding agents, document analysis and automated data label-
+ing. Such applications differ in context reuse, interaction
+structure, arrival patterns and concurrency (Lin et al., 2024;
+Xiang et al., 2026). A coding agent accumulates tool outputs
+across turns, document analysis retains reference material,
+and chat or labeling services may process many indepen-
+dent requests. These behaviors create different demands on
+global-attention KV, window caches and recurrent states; no
+application label alone determines which component limits
+serving capacity.
+CPU–GPU superchips offer a larger memory hierarchy for
+these workloads by coupling GPU memory with host mem-
+ory through high-bandwidth interconnects. The bandwidth
+of this link has grown by an order of magnitude in five
+With TideCache
+Incoming Request Demand
+Global-KV
+(Full, DSA, QSA)
+Bounded States
+(SWA, GDN, KDA)
+AdmittedBlocked
+(a) Sharing capacity across cache components.
+Request 
+Request Request
+With TideCache
+GPU
+CPU
+Bandwidth underutilized Layer-wise Streaming
+Global-KV expanded
+(b) Utilizing idle CPU–GPU bandwidth during decode.
+Figure 1: Two opportunities for efficient hybrid-model serving:
+sharing cache capacity and exploiting idle decode-time bandwidth.
+years (Table 1): from 64 GB/s over PCIe 4.0 on A100 to
+900 GB/s over NVLink-C2C on Grace Hopper, and 1.8 TB/s
+on Vera Rubin (Evans et al., 2022; Aubrey & Stam, 2025;
+Aubrey, 2026). This allows GPUs to access host-resident
+data through both direct memory accesses and explicit trans-
+fers. Host memory thus provides an additional tier for the
+different cache components maintained by hybrid models.
+Existing systems improve hybrid models’ memory utiliza-
+tion through cache allocation (Zheng et al., 2024; Kwon
+et al., 2023). Static partitioning reserves a fixed budget for
+each component and can leave one pool underused while
+another runs out of space (Figure 1a). Dynamic sharing
+schemes, such as SGLang’s Unified Memory Pool and
+vLLM’s Hybrid KV Cache Manager, reduce this imbal-
+ance (SGLang Team, 2026; vLLM Team, 2026). However,
+arXiv:2611.26619v1 [cs.DC] 19 Nov 2026
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 2
+x N
+Hybrid Block
+Global Attention Layer
+LM Head
+···
+Full Attn
+SWA
+DSA QSA
+GDN KDA
+GPU Memory
+Computation Pattern
+Bounded State Layer
+Bounded State Layer
+Embedding
+Figure 2: Illustration of a typical hybrid LLM architecture. Global-
+attention layers (full, DSA or QSA (Qiu et al., 2026)) hold a global-
+KV that grows with the context; bounded-state layers (sliding
+window, GDN, KDA) hold a window KV or recurrent state of
+fixed size per request. All cache components share GPU memory.
+sharing an arena across cache layouts can require changes
+to indexing and memory access, complicating integration
+with attention backends and other serving features.
+A complementary line of work uses offloading to reduce
+GPU memory residency. HiCache (Xie, 2025) preserves
+reusable contexts in a hierarchical cache and restores them
+for later execution, reducing repeated prefill computation.
+However, restored prefixes remain GPU-resident during
+subsequent decoding. HiSparse (Xie et al., 2026) reduces
+active requests’ GPU footprint by fetching selected KV
+entries during decode, but is specialized for sparse attention.
+General offloading systems such as FlexGen and Pie (Sheng
+et al., 2023; Xu et al., 2024) support larger inference batches
+through tensor placement and transfer scheduling, but do
+not leverage the cache access patterns of hybrid models.
+To this end, we present TideCache, a hybrid-model serving
+system with three components: the Transparent Cache
+Pool, a Cache Streamer, and a Request Scheduler. Our
+key observation is that bounded-state layers create inter-
+vals of computation during which the historical KV of the
+next global-attention layer is not yet needed. The Cache
+Streamer exploits idle CPU–GPU bandwidth during decode
+to prefetch host-resident prefixes into GPU slots shared
+across global-attention layers (Figure 1b). Overlapping
+these transfers with computation expands effective global-
+KV capacity: requests with reusable host-resident prefixes
+shrink their GPU footprint, while newly generated KV stays
+resident. To make the released capacity available to other
+cache components, the Transparent Cache Pool redistributes
+physical pages behind the reserved virtual addresses of the
+hybrid subpools. The Transparent Cache Pool transparently
+supports existing cache layouts and attention backend inter-
+faces, without requiring changes to either. The two memory
+mechanisms work together: layer-wise KV streaming frees
+HBM that can hold window caches and recurrent states
+for additional requests, and a larger decode batch provides
+more computation with which to overlap subsequent trans-
+fers. The Request Scheduler coordinates these mechanisms,
+selecting resident or streamed execution and triggering sub-
+Platform (year) CPU–GPU interconnect GB/s vs. A100
+A100 (2020) PCIe 4.0 ×16 64 1×
+H100 (2022) PCIe 5.0 ×16 128 2×
+GH200 (2023) NVLink-C2C 900 14×
+GB300 (2025) NVLink-C2C 900 14×
+VR300 (2026) NVLink-C2C 1,800 28×
+Table 1: Bidirectional bandwidth of the CPU–GPU interconnect
+across NVIDIA generations: one PCIe ×16 slot per GPU, and one
+NVLink-C2C interface per Grace superchip (shared by the two
+GPUs of a GB300 superchip).
+pool capacity adjustments according to request and queue
+conditions.
+We implement TideCache in SGLang and evaluate seven
+model/platform configurations on GB300 and GH200 su-
+perchips without model-specific kernel changes. Across
+mixtures of Chat and Coding Agent traffic, TideCache com-
+pletes up to 2.04× as many agent turns, reduces overall
+P50 per-token latency by 20–59%, and improves agent P50
+TTFT by 1.40–3.05× compared with SGLang with HiCache.
+The Transparent Cache Pool achieves 96.3–113.6% of the
+turns of the better of two hand-tuned partitions at each fixed
+load; under a shifting workload on GH200, the full system
+completes 59% more agent turns and reduces agent P50
+TTFT by 78% relative to SGLang with HiCache. At equal
+batch size, the system adds at most 6.3% to decode-step
+latency.
+This paper makes three contributions:
+• We identify idle partition capacity and idle decode-time
+CPU–GPU bandwidth as two opportunities in hybrid serv-
+ing.
+• We design the Transparent Cache Pool, the Cache
+Streamer and the Request Scheduler, and build them be-
+hind fixed virtual addresses in SGLang.
+• We evaluate seven model/platform configurations on two
+superchip platforms across varying workloads.
+2 BACKGROUND
+2.1 Hybrid Model Inference
+An autoregressive model runs a prefill phase, which builds
+per-layer state for the input, and a decode phase, which
+produces one token per request per step and updates that
+state. What the state is depends on the layer (Figure 2). A
+global-attention layer lets every token attend to all earlier
+positions, so its Key–Value (KV) cache grows with the
+context. A bounded-state layer keeps a state whose size is
+independent of the context (Peng et al., 2022): a sliding-
+window layer keeps the KV of the most recent window, and
+a recurrent layer such as Mamba, Gated DeltaNet or Kimi
+Delta Attention keeps a fixed-size state updated in place.
+The model stacks the hybrid block of Figure 2 repeatedly,
+placing one global-attention layer every few bounded-state
+layers. We call the data each layer type keeps a cache
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 3
+component: global-KV, window KV and recurrent state;
+where the distinction does not matter we write state for the
+two bounded components. For Ring-2.6-1T at TP4 with
+BF16 caches, a 67K-token context uses about 0.72 GiB of
+global-KV per GPU, while one recurrent-state slot occupies
+35 MiB. The evaluated SGLang configuration budgets five
+such slots per running request for admission (175 MiB, or
+0.17 GiB), independent of context length.
+2.2 Hybrid Cache Management
+Serving systems reuse the cached state of a prefix to avoid
+prefilling it again. In a hybrid model a global-KV hit alone
+is not enough: a bounded-state layer can resume only from
+a checkpoint at the matched position, so every component
+must be consistent at the same boundary. SGLang’s unified
+radix cache coordinates matching, insertion and eviction of
+all components under one prefix tree (Zheng et al., 2024;
+Huang et al., 2026), and its memory pool owns the tensors
+and decides how much GPU memory each component re-
+ceives, either through a partition fixed at start-up or through
+a unified pool whose boundary moves at run time (SGLang
+Team, 2026). HiCache extends the tree to host memory:
+evicted prefixes and checkpoints are backed up there and
+loaded back before a session’s next turn runs (Xie, 2025).
+TideCache replaces only the memory-pool layer and inherits
+the radix cache and HiCache.
+2.3 Offloading on CPU–GPU Superchips
+On Grace superchips the GPU reaches host memory over
+NVLink-C2C; one GB300 GPU reads pinned host memory
+at 211 GB/s, and four GPUs reading concurrently reach
+182–192 GB/s each. Two ways of using this path differ
+in what stays on the GPU. Request-level restore copies a
+session’s prefix back once before the turn runs; the prefix
+is then resident for the whole turn (Xie, 2025). Layer-wise
+loading keeps on the GPU only the layers about to execute
+and transfers the rest again in every decode step (Xu et al.,
+2024); it is hidden only if each layer’s copy finishes before
+that layer starts, which depends on how much compute
+separates the layers that need the data.
+3 MOTIVATION
+3.1 Cache Demand Depends on the Workload
+Different workloads stress different parts of a hybrid
+model’s cache. A busy chat or data-labeling service may
+have many requests active at once, each requiring its own
+window KV or recurrent state. Coding agents or document
+analysis may instead retain substantial context, increasing
+the global-KV footprint per request. These examples de-
+scribe demand patterns, not fixed application categories.
+For N running requests with mean context ¯c, global-KV
+demand grows with N ¯c, whereas bounded-state demand
+0 20 40 60 80 100
+Running Requests
+1K
+4K
+16K
+64K
+Mean Context (Tokens)
+ 
+Global-KV-Bounded
+State-Bounded
+Global-KV Capacity: N · c = G
+State Capacity: N = S
+Figure 3: Loads that one GPU of Ring-2.6-1T (TP4) can run under
+SGLang’s default partition (state : global-KV = 0.9). The state
+pool caps the request count at S = 61; the global-KV pool caps
+the product of request count and context length at G = 1.09M
+tokens.
+grows only with N . A fixed partition can therefore exhaust
+one component while leaving another underused. Figure 3 il-
+lustrates this imbalance using Ring-2.6-1T under SGLang’s
+default partition. The state pool limits concurrency to 61
+requests even when most of global-KV remains unused.
+Conversely, at 64K tokens per request, global-KV holds
+only 17 requests while most of the state pool remains un-
+used. A different partition moves these limits but retains
+the tradeoff: giving more memory to one component leaves
+less for the others. In a mixed workload, demand shifts with
+each request source’s arrival rate, so a partition tuned for
+one mix can become a bottleneck for another. Repartition-
+ing cannot increase the GPU’s total cache budget: when
+combined demand exceeds HBM capacity, it only changes
+which requests wait.
+3.2 The CPU–GPU Link Is Idle During Decode
+HiCache uses host memory between turns: a session’s prefix
+is restored in full before its next turn is admitted and stays
+resident until the turn ends. During decode, which domi-
+nates the turn, the host-to-device link carries almost nothing.
+Its capacity is large: a GB300 GPU reads host memory at
+211 GB/s, so one 57 ms decode step of Ring-2.6-1T at the
+loads of Section 5 could move about 12 GB per GPU at that
+bandwidth. A hybrid model can use this capacity because
+only its global-attention layers read the prefix. Between two
+of them, 7 bounded-state layers on Ring-2.6 compute with-
+out needing any global-KV, so the next layer’s prefix can
+be transferred in that interval and the previous layer’s can
+be discarded. A request served this way needs device mem-
+ory for a few global-attention layers at a time rather than
+for all of them. More computation per decode step allows
+more transfer to overlap. Diverse workloads can create this
+opportunity: concurrent requests enlarge the decode batch
+while other requests retain reusable host-resident prefixes.
+The relevant properties are batch computation and cache
+demand, rather than application identity.
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 4
+SGLang
+(Zheng et al., 2024)
+vLLM
+(Kwon et al., 2023) 
+TideCache
+Technique 
+Unified Memory Pool
+(Zhang & SGLang Team, 2026)
+Hybrid KV Manager
+(vLLM Team, 2026) 
+Transparent Cache Pool
+Dynamic Sharing
+Copy-Free Repartitioning
+Transparency
+Streaming Compatibility
+Table 2: Comparison of hybrid cache management solutions.
+4 DESIGN
+Motivated by the observations in Section 3, we build Tide-
+Cache, a serving system with three components. The Trans-
+parent Cache Pool (TCP, Section 4.1) repartitions GPU
+memory at run time by moving physical pages to the cache
+component that blocks admission. The Cache Streamer
+(Section 4.2) serves streamed requests by copying each
+global-attention layer’s prefix into a shared slot just before
+that layer runs. The Request Scheduler (Section 4.3) decides
+whether the first request in SGLang’s waiting queue (the
+head request) runs with its prefix resident on the GPU or
+streamed from host memory, and which cache component
+blocks it if neither fits. All three operate on one memory lay-
+out whose defining property is that every cache component
+keeps fixed virtual addresses: attention backends, the page
+table, CUDA graphs and HiCache address the cache as they
+always have, and TideCache only changes which physical
+pages back an address and which host rows are present at
+an address during a step.
+Figure 4 presents TideCache’s architecture. The Request
+Scheduler controls admission to the resident and streaming
+regions, shown by its two labeled arrows, and dispatches
+admitted requests to the inference engine. The data plane ex-
+poses virtual cache layouts, physical GPU memory and host
+cache. The Transparent Cache Pool manages a shared arena
+of GPU pages, repartitioning it among cache components
+as demand changes. For the head request, the scheduler
+selects resident or streamed execution, or reports the block-
+ing cache component to the Transparent Cache Pool for
+growth between forward passes. Before each forward pass
+the Cache Streamer assigns slot rows to the batch’s streamed
+prefixes and prepares their copies, while HiCache restores
+resident prefixes and backs up finished turns as before.
+4.1 Transparent Cache Pool
+As Section 3.1 shows, a fixed partition can block requests
+even when another cache component has unused capacity.
+The Transparent Cache Pool addresses this imbalance by dy-
+namically repartitioning a shared GPU physical page arena
+among global-KV, window KV and recurrent state. Each
+cache component has a subpool: a fixed virtual address
+range backed by a variable number of physical pages. To
+grow a subpool, the Transparent Cache Pool maps additional
+arena pages into its virtual range; to shrink one, it unmaps
+pages that no active request uses, making them available to
+another subpool. This adjusts capacity without relocating
+live data or changing its virtual addresses.
+The physical arena is allocated once in 2 MiB pages through
+the CUDA virtual memory API (NVIDIA, 2026b). Each
+subpool reserves more virtual address space than any phys-
+ical share it will receive, and its tensors span this reserva-
+tion. The allocator uses only rows whose backing pages
+are mapped. Rows retain SGLang’s index addressing, so
+forward passes are independent of physical page locations.
+Transparent dynamic sharing. Table 2 contrasts how dy-
+namic sharing affects existing cache interfaces.
+1 
+SGLang’s
+Unified Memory Pool (UMP) allocates global-KV and
+bounded state from opposite ends of a raw uint8 buffer.
+It packs all layers’ KV for a page into one page envelope;
+reclaiming fragmented space can require copying live en-
+velopes and updating address mappings. This page-major
+layout requires stride-compatible attention backends and
+logical-to-physical index translation (SGLang Team, 2026;
+Zhang & SGLang Team, 2026). In this revision, UMP re-
+jects HiCache and LMCache: host pools are not initialized,
+and host offloading lacks logical-to-physical slot transla-
+tion (SGLang Contributors, 2026). vLLM’s Hybrid KV
+Cache Manager shares uniformly sized pages among cache
+groups without relocating live blocks (vLLM Team, 2026;
+vLLM Team and Inferact, 2026). KV-transfer connectors
+must implement SupportsHMA to handle per-group block
+lists and their asynchronous release (vLLM Contributors,
+2026).
+These designs expose pool-specific layouts or grouping to
+cache consumers. TCP confines repartitioning to physi-
+cal page mappings. It preserves per-layer tensors, virtual
+addresses and cache indexing, enabling copy-free reparti-
+tioning without pool-specific adaptation of attention back-
+ends or HiCache. The same virtual layout natively supports
+aliased mappings for layer-wise streaming (Section 4.2),
+preserving existing cache interfaces.
+1
+Audited at SGLang revision 25ce8063 (the evaluation
+baseline) and vLLM revision 94a29d3. SGLang’s Uni-
+fied Memory Pool is disabled by default and requires
+--enable-unified-memory.
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 5
+Transparent Cache Pool (§4.1)
+BSLBSLBSL
+GAL
+x N
+Hybrid block
+Control Plane
+Mixed Workload
+Inference Engine
+Request Scheduler (§4.3)
+Cache Streamer (§4.2)
+GPU
+CPU
+Data Plane
+Virtual Layouts
+Physical Memory
+Bounded States 
+Global-KV
+Layers
+Host Memory
+State Slots
+Tokens
+HiCache Swapping
+Streaming
+Layer-wise Streaming
+Scheduling & Admission
+GPU
+H2D
+Double buffer overlap
+Resident
+Bounded States
+Global-KV (Resident)
+Global-KV (Streaming)
+Aliased Mapping
+1 to 1 Mapping
+Chat 
+Agent
+Document Labeling
+Resident
+Streaming
+Figure 4: TideCache overview: the Request Scheduler controls resident- and streaming-region admission; the Transparent Cache Pool
+manages cache backing, and the Cache Streamer feeds shared GPU slots from host memory.
+GPU Forward
+Epoch k
+Transparent
+Cache Pool
+Async Worker
+Epoch k+1
+1. Plan
+cuMemUnmap
+Launch
+2. Park
+Step Fence
+3. Poll
+cuMemMap
+4. Apply
+Epoch k+2
+Finish
+Figure 5: One page move across epochs: plan and park on the
+scheduler thread, unmap and map on a worker after the step fence,
+apply at the next epoch in which every rank is idle.
+Move protocol. The Transparent Cache Pool rebalances
+capacity once per epoch of E = 8 forward passes, with at
+most one move in flight (Figure 5). It plans the receiver,
+the amount and the donors, and parks the donor rows by
+removing them from their allocator’s free list; rows in use
+are never touched. A step fence waits until every forward
+pass issued before the park has completed. A worker thread
+then calls cuMemUnmap on the parked pages and cuMemMap
+to back the receiver’s lowest parked rows, followed by
+cuMemSetAccess; these driver calls do not wait for the GPU
+and touch only memory no batch may use, so forward passes
+continue. The pool manager polls the worker at each epoch
+and applies the move, un-parking the receiver’s rows, in
+the first epoch in which every rank’s worker is done. Each
+epoch starts with one all-reduce of a busy flag, so all ranks
+apply the same move before the same forward pass and
+build identical batches.
+Policy. The Transparent Cache Pool adopts a failure-
+driven repartitioning policy to direct capacity to the com-
+ponent blocking admission while limiting cache eviction.
+When the Request Scheduler cannot admit the head request
+because a subpool lacks capacity, it asks the Transparent
+Cache Pool to grow that subpool. This subpool is the re-
+ceiver; pages come from the following sources, in order of
+increasing reclamation cost:
+(1) Free pages, which are not assigned to any subpool.
+(2) 
+Idle capacity in other subpools, reclaimed by unmap-
+ping pages from unused rows. These subpools act as
+donors and shrink as the receiver grows.
+(3) Cold cached prefixes in donor subpools, defined as
+prefixes untouched for τ seconds. Evicting a cold prefix
+and its checkpoints releases their cache rows.
+The Transparent Cache Pool exhausts each source before
+proceeding to the next. If growth can be funded without evic-
+tion, its size is scaled by the waiting-queue length (capped
+at k) to avoid admitting only one request per multi-epoch
+move. If eviction is required, growth is limited to the head
+request’s needs to avoid discarding more cached data than
+necessary. Hot cached prefixes are not reclaimed as donors,
+because discarding a prefix reused after a tool gap can force
+recomputation. A subpool shrinks only to supply a receiver.
+Before admission fails, TCP can also grow a subpool whose
+free space runs low by one small step from idle capacity or
+cold cache in other subpools, sparing hot prefixes from later
+eviction.
+4.2 Cache Streamer
+Streaming every request’s context at every decode step can
+exceed the link’s transfer budget. For example, the GPT-
+OSS-120B ablation (Section 5.3) sustains a batch of 29
+requests with 8K-token contexts on GH200. Their BF16
+global-KV occupies 8.76 GB across 18 global-attention
+layers. Transferring this entire batch at 400 GB/s would take
+21.9 ms per step, exceeding the measured 19.7 ms decode
+step with selective streaming. Layer-wise pipelining alone
+therefore cannot hide all-batch transfers at this operating
+point. The Cache Streamer instead streams only a subset
+of requests selected by the Request Scheduler, keeping the
+rest resident. This raises three questions: how to reduce
+only these requests’ physical footprint, how to move their
+changing KV addresses without breaking the decode graph,
+and how much transfer can be hidden.
+How can selected requests use less GPU memory? The
+global-KV subpool separates resident and streaming regions
+while retaining the same per-layer tensor interfaces (Fig-
+ure 6). The resident region has independent backing pages
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 6
+KV1
+KV2
+KV3
+KVn 
+···
+···
+···
+n device slots 
+2 device slots
+1 to 1 Mapping
+GPU Memory
+Global-KV Virtual Layout
+CPU Memory 
+HiCache Swapping 
+Layer-wise Streaming
+Aliased Mapping
+A
+B
+Resident Region Streaming Region
+A
+B
+A
+B
+Figure 6: The global-KV subpool (KV1, KV2, etc. denote succes-
+sive layers’ caches): a resident region with its own pages per layer
+and a streaming region whose L layer ranges alias M = 2 slots;
+HiCache restores into the former, streaming feeds the latter.
+Decode Forward
+GPU
+H2D
+KV2 
+BSL 
+KV3 
+BSL 
+KV4 BSL KV5
+Slot B
+Slot A
+BSL
+Transfer KV3
+Transfer KV4
+Read
+Transfer KV5
+Read
+Transfer KV6
+Read
+Read
+Transfer KV3 
+Transfer KV4 
+Transfer KV5 
+Transfer KV6
+Attn(KV2) done:
+Slot B free
+KV4 is ready for Attn
+Figure 7: Double-buffered overlap with two slots: reading KV2
+releases slot B for KV4’s transfer, which must finish before atten-
+tion uses KV4. Bounded-state layers (BSL) and global attention
+provide computation to overlap with H2D.
+for every layer, managed by TCP. It holds the prefixes of
+requests served without streaming and the newly generated
+KV of all requests. Only historical prefixes already available
+in host memory are streamed; generated KV is backed up
+by HiCache at the end of the turn.
+At start-up, the streaming region’s virtual ranges for L
+global-attention layers are mapped onto M = 2 physical
+slots, with layer ℓ using slot (ℓ − 1) mod M . These aliased
+mappings let different layers address the same physical
+pages through their original per-layer tensors. A streamed
+prefix occupies only M/L of its full-layer global-KV foot-
+print on the GPU. Its rows hold one layer’s prefix at a time;
+generated tokens remain in separate resident rows. The slot
+capacity is set at start-up using the bound in Equation 1,
+and the alias mappings remain fixed during execution. TCP
+can repartition the resident backing without changing these
+mappings.
+These slots support the double-buffered overlap pipeline in
+Figure 7. A single H2D stream fills one slot while the GPU
+reads the other, using both bounded-state computation and
+global attention to hide transfers. For example, after atten-
+tion finishes reading KV2 from slot B, the copy stream can
+overwrite it with KV4 while computation proceeds through
+KV3 and the intervening bounded-state layers. Realizing
+this schedule requires coordinating slot reuse and KV avail-
+ability without interrupting the decode graph.
+Bounded-State Layers 
+Global Attention Layers 
+Useful KV transfer
+Bubble / Launch Overhead 
+Extra KV transfer 
+Handshake nodes
+(a) Graph Segmentation
+GPU
+H2D
+GPU
+H2D
+GPU
+H2D
+(b) Fixed-Range Transfer
+(c) Graph-Compatible Handshake
+KV1 
+KV2 
+KV3 
+KV4
+KV1 
+KV2 
+KV3 KV4
+KV1 
+KV3 
+KV4
+KV1 
+KV2 
+KV3 
+KV4
+KV1 
+KV3 
+KV4
+KV1 
+KV2 
+KV3 
+KV4
+Time
+KV2
+KV2
+Segmented Graph
+Full Graph
+Full Graph
+Selective KV Transfer
+Low Launch Overhead
+Selective KV Transfer
+Low Launch Overhead
+Low Launch Overhead 
+Selective KV Transfer
+Figure 8: Selective KV transfer with low launch overhead: (a)
+Graph Segmentation transfers selected KV but incurs repeated
+launches; (b) Fixed-Range Transfer retains low launch overhead
+but moves extra KV; (c) Graph-Compatible Handshake achieves
+both. Timelines are schematic.
+How can selective KV transfer retain low launch
+overhead? The pipeline must transfer only the batch’s
+streamed prefixes, whose host addresses, destination rows
+and lengths can change each step. A CUDA graph, how-
+ever, captures a fixed set of operations and dependencies.
+The difficulty is bidirectional: a transfer must wait until
+the previous reader releases its slot, and a later attention
+operation inside the same decode step must wait for that
+transfer. Figure 8 compares three designs for selective KV
+transfer and low launch overhead.
+Graph Segmentation (Figure 8a) divides the decode graph
+into segments and submits dynamic copies and their de-
+pendencies between segment launches. The boundaries let
+the host submit a copy and its completion record before
+enqueueing the consumer’s wait. This supports selective
+KV transfer, but repeated graph launches and host coordina-
+tion can expose submission bubbles. Fixed-Range Transfer
+(Figure 8b) captures copies of a fixed host range into the
+slots alongside computation, retaining low launch overhead
+through a full decode graph. The copies also move inactive
+rows and unused capacity, however, wasting link bandwidth
+and delaying attention when the extra transfers exceed the
+available overlap.
+Our Graph-Compatible Handshake (Figure 8c) retains
+both properties: low launch overhead and selective KV
+transfer. Before replay, the Cache Streamer assigns the
+batch’s streamed prefixes to contiguous slot rows, up-
+dates their page-table entries, and coalesces adjacent host
+rows into source–destination copy runs. This prepa-
+ration changes metadata only; it adds no KV staging
+copy. The Cache Streamer submits these runs with
+cudaMemcpyBatchAsync (NVIDIA, 2026a) on the H2D
+stream, copying directly from the host cache into the slots
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 7
+without transferring KV for requests outside the batch.
+Two persistent flags coordinate each layer’s use of a slot. On
+the copy stream, a transfer waits for and clears FREE from
+the previous reader, copies the selected rows, and publishes
+READY. Inside the graph, small kernels wait for and clear
+READY before the layer’s first KV access and publish FREE
+after its final read. The arrows in Figure 8c illustrate both
+dependencies: completing KV1’s reads permits KV3’s trans-
+fer, whose completion permits KV3’s reads. Each flag is
+cleared when consumed, preventing a previous step’s signal
+from satisfying the current wait. The first use of a slot waits
+for its last reader in the previous step; both slots start free.
+The host submits the first transfer into each slot, launches
+the full decode graph once, and then submits the remaining
+transfers. Execution-time flag checks let the graph wait
+for these transfers even though their submission follows its
+launch. Thus DMA addresses and lengths can vary while
+graph nodes and flag addresses stay fixed. The host need not
+wait for individual layers, and a late transfer stalls its con-
+sumer until the KV is ready. Each auxiliary kernel uses one
+warp and replays within the graph, without a separate host
+launch. This preserves selective-transfer efficiency without
+fragmenting the decode graph; the combined implementa-
+tion overhead is evaluated in Section 5.3.
+How much can streaming expand effective global-KV
+capacity? For a fixed GPU cache budget, the useful ex-
+pansion is bounded by how much host-resident KV can be
+delivered within each decode step. With L global-attention
+layers, b bytes per row and layer, computation time T and
+sustained link bandwidth BW, streaming A rows transfers
+LAb bytes per step. To hide these transfers, we require
+LAb ≤ η BW T , where η < 1 leaves scheduling slack. The
+resulting hidden bound C limits admission (Section 4.3).
+With M = 2 streaming slots, the bound and relative capacity
+gain are
+C = 
+η BW T
+L b 
+, r = 
+C (1 − M/L)
+D 
+, (1)
+where D is the capacity, in rows, of an entirely resident
+global-KV pool with the same GPU budget. Slots for C
+streamed rows consume the equivalent of M C/L resident
+rows, leaving a net gain of C(1 − M/L). Ignoring page
+rounding, effective capacity therefore reaches (1 + r)D,
+provided the slots fit within the GPU budget. This is an
+aggregate bandwidth bound; transfers must also meet each
+layer’s deadline.
+In the GPT-OSS-120B ablation (Section 5.3), L = 18, b =
+2 KiB, M = 2, and D = 147,648. The sizing calibration
+(T = 13.16 ms, BW = 400 GB/s, η = 0.9) gives C ≈
+128.5
+K and 77% capacity gain. The configured 126,976
+streaming rows plus 133,056 resident rows yield 260,032
+tokens after page rounding—1.76× the original capacity.
+Algorithm 1 Request Admission
+Input: r: (n
+s
+, n
+f 
+, h); queue Q; streamed rows A; bound C
+1: if n
+s 
+> free(S) then GROW(S); return
+2: 
+if h ≥ h
+min 
+and room(G) − h < PRESSURE(Q) then
+3: if A + h ≤ C then
+4: ADMIT(r, streamed); A ← A + h; return
+5: else if h ≤ C then
+6: SKIP(r); return
+7: end if
+8: end if
+9: if n
+f 
++ h ≤ room(G) then
+10: ADMIT(r, resident)
+11: else
+12: GROW(G)
+13: end if
+14: PRESSURE(Q) = 
+P
+q∈Q 
+need(q) + N 
+¯
+ℓ/2 + λ 
+¯
+ℓ ¯p ϕ
+15: procedure GROW(X) {TCP, next epoch}
+16: n ← need(X) − free(X)
+17: if n ≤ idle then n ← n · min(|Q|, k)
+18: TAKE(n) {free, idle, cold}
+19: PARK; FENCE; REMAP; APPLY
+20: end procedure
+For a fixed model and slot count, more bandwidth or longer
+computation increases the expansion; a larger per-token KV
+footprint or original resident capacity reduces the relative
+gain. We size C using an offline decode calibration at the ex-
+pected batch. Extra capacity serves host-resident historical
+prefixes; newly generated KV remains resident. Higher con-
+currency follows when global-KV capacity limits admission
+and the other cache components have room.
+4.3 Request Scheduler
+The Request Scheduler coordinates TCP and the Cache
+Streamer to admit more requests within the available GPU
+capacity and transfer budget. For the head request r, it
+considers its state slots n
+s
+, uncached global-KV rows n
+f 
+,
+and host-cached prefix length h. A resident turn holds
+n
+f 
++ h resident rows. A streamed turn keeps n
+f 
+rows
+resident and uses h streaming-slot rows, transferring h b
+bytes per layer each step; total streamed rows must stay
+within C (Section 4.2). If capacity is insufficient, TCP can
+grow the blocking subpool using free pages, idle capacity,
+or cold cache. Algorithm 1 gives the decision order.
+A request is streamed only when the resident region is con-
+tended: PRESSURE projects the region’s demand over one
+turn from the rows the waiting requests need, the decode
+growth of the N running requests over a mean output length
+¯
+ℓ
+, and the arrivals during that turn (λ per step, prompt length
+¯p, cache-miss fraction ϕ), all count-based running averages
+of events every rank observes. A request selected for stream-
+ing skips this iteration if the slots are full, allowing requests
+needing other resources to proceed. room(G) counts the
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 8
+Model Hybrid combination TP Platform
+Kimi K3 (48L) MLA : KDA = 1 : 3 4 GB300
+Ring-2.6-1T MLA : LA = 1 : 7 4 GB300
+GLM-5.3-Flash DSA : KDA = 11 : 34 1 GB300
+Qwen3.8-2.4T (36L) GQA : GDN = 1 : 3 4 GB300
+GLM-5.3-Flash DSA : KDA = 11 : 34 4 GH200
+Qwen3.8-27B GQA : GDN = 1 : 3 1 GH200
+GPT-OSS-120B GQA : SWA = 1 : 1 1 GH200
+Table 3: Hybrid layer combinations and hardware configurations
+of the evaluated models. MLA: multi-head latent attention; DSA:
+DeepSeek sparse attention; GQA: grouped-query attention; KDA:
+Kimi Delta Attention; GDN: Gated DeltaNet; LA: Lightning linear
+attention; SWA: sliding-window attention.
+resident region’s free rows and cached rows with a host
+copy, minus a reserve for in-flight prefills; h
+min 
+is the mini-
+mum prefix size worth streaming.
+5 EVALUATION
+5.1 Experimental Setup
+Implementation. TideCache adds about 9K lines to
+SGLang, mainly in a memory-pool package. It sup-
+ports multi-head, latent and sparse-indexed global attention,
+sliding-window caches and recurrent states, while preserv-
+ing attention backends and the CUDA graph runner.
+Testbed. We use two superchip platforms. The GB300
+node has four NVIDIA GB300 GPUs with 288 GB of
+HBM3e each, connected by NVLink, and two 72-core Grace
+CPUs with 960 GB of LPDDR5X host memory; each GPU
+reaches host memory over NVLink-C2C at a measured
+211 GB/s host-to-device. The GH200 superchip pairs one
+72-core Grace CPU with 480 GB of LPDDR5X and one
+H100 GPU with 96 GB of HBM3 over NVLink-C2C.
+Models. Table 3 lists seven model/platform configurations,
+covering latent, grouped-query and sparse-indexed global
+attention over three kinds of recurrent layer and sliding-
+window attention. Kimi K3 and Qwen3.8-2.4T use their
+first 48 and 36 layers to fit in HBM, preserving the cache
+geometry per layer. SGLang’s memory fraction is left at its
+normal deployment value (0.80–0.95).
+Workloads and metrics. We construct synthetic mixtures
+from ShareGPT request traces (anon8231489123, 2023)
+and multi-turn Claude Code traces released by SemiAnaly-
+sis (SemiAnalysis, 2026). The former have 896–1152 input
+tokens and 703 output tokens on average, and arrive as an
+open-loop Poisson process. The latter have 40K–110K-
+token contexts and 8–28 turns; closed-loop replay preserves
+tool gaps and feeds outputs into subsequent turns. Both
+sources share one first-come-first-served queue, without ap-
+plication labels or priorities supplied to the scheduler. We
+vary the independent-request arrival rate and the number of
+concurrent sessions; configuration labels use req/s × ses-
+sions. After warm-up (360 s on GB300; at least 600 s on
+GH200), the measurement window is 600 s, or 900 s for the
+shifting workload. Turns/s is the number of agent-session
+turns completed within the window divided by the window
+duration. P50 per-token latency is the median, over all re-
+quests submitted within the window, of end-to-end request
+latency divided by actual output-token count. P50 TTFT
+is the median submission-to-first-token latency for session
+requests submitted within that window. Turns/s and TTFT
+thus describe agent sessions, while per-token latency covers
+the full mixture; both latencies include prefill and queueing,
+and they count the submitted cohort’s completions after the
+window.
+5.2 End-to-End Performance
+We evaluate performance under memory pressure across
+seven configurations, then examine adaptation to a workload
+whose demand changes during execution.
+Performance under memory pressure. Figure 9 uses one
+load point per configuration, where session prefixes exceed
+the resident global-KV capacity. Without HiCache, repeated
+prefix computation occupies the GPU and delays subsequent
+requests. HiCache avoids much of this recomputation, but
+each restored prefix remains in GPU memory throughout
+its turn, limiting the sessions that can proceed concurrently.
+TideCache relieves this capacity constraint by reusing GPU
+memory across global-attention layers. Relative to SGLang
+w/ HiCache (Tuned), it completes up to 2.04× as many
+turns, reduces overall P50 per-token latency by 20–59%,
+and improves agent P50 TTFT by 1.40–3.05×. TideCache
+reduces TTFT by relieving memory pressure and shortening
+the wait to serve session prefixes. Turn gains reach up to
+2.04× on GH200 and 1.44× on GB300, consistent with the
+larger capacity benefit when less HBM remains for global-
+KV. Section 5.3 examines the effect of baseline partition
+tuning.
+Adaptation to workload changes. Figure 10 runs
+Qwen3.8-27B on GH200 after a 900 s warm-up. The 900 s
+measurement comprises three 300 s phases: independent-
+request arrivals rise from 0.05 to 1.6 req/s and then return
+to 0.05 req/s. Ten agent workers replay ten sessions before
+and after the burst; new agent turns pause during the burst
+while in-flight requests finish. This shifts demand between
+global-KV and bounded state. The static baselines retain a
+state : global-KV ratio of 1.0, while both TideCache variants
+start at 0.6 and adapt online. SGLang, SGLang w/ HiCache,
+TideCache w/o streaming, and TideCache complete 57, 115,
+174, and 183 agent turns, respectively. Relative to HiCache,
+TideCache completes 59% more turns, reduces overall P50
+per-token latency from 63.4 to 39.3 ms (38%), and reduces
+agent P50 TTFT from 25.70 to 5.68 s (78%).
+The timelines expose the difference between fixed and adap-
+tive allocation. HiCache’s pool capacities remain unchanged
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 9
+0
+0.5
+1
+1.5
+2
+2.5
+GH200
+0.38
+1.00
+2.43
+0.55
+1.00
+1.78
+0.50
+1.00
+2.29
+0
+0.5
+1
+1.5
+2
+2.5
+GB300
+0.57
+1.00
+1.42
+0.53
+1.00 
+1.26
+0.31
+1.00
+1.54
+0.29
+1.00
+1.30
+0
+0.5
+1
+1.5
+2
+0.36
+1.00
+1.82
+0.54
+1.00
+1.31
+0.56
+1.00
+2.04
+0
+0.5
+1
+1.5
+2
+0.55
+1.00
+1.40
+0.52
+1.00
+1.44
+0.31
+1.00 
+1.21
+0.28
+1.00 
+1.08
+GLM-5.3-Flash Qwen3.8-27B GPT-OSS-120B
+0
+0.5
+1
+1.5
+2
+2.5
+3
+3.5
+0.32
+1.00
+3.05
+0.53
+1.00
+2.16
+0.48
+1.00
+3.01
+Kimi K3 
+Ring-2.6-1T 
+GLM-5.3-Flash Qwen3.8-2.4T
+0
+0.5
+1
+1.5
+2
+2.5
+3
+3.5
+0.41
+1.00
+2.83
+0.42
+1.00
+2.34
+0.23
+1.00
+1.50
+0.18
+1.00
+1.40
+(a) P50 Latency / Token Speedup
+(b) Turns/s Speedup
+(c) P50 TTFT Speedup
+Normalized Speedup
+SGLang (Tuned) SGLang w/ HiCache (Tuned) TideCache
+Figure 9: End-to-end performance across seven model/platform configurations. (a) P50 latency / token speedup across all requests; (b)
+turns/s and (c) P50 TTFT speedups for agent sessions. Both baselines use their best tested split ratios. Values are normalized to SGLang
+w/ HiCache (Tuned). All panels are higher-is-better. GH200 is on the left, GB300 on the right.
+0
+50
+100
+150 
+135.8
+63.4 
+40.3 
+39.3
+(a) P50 Latency / Token (ms)
+0.0
+0.1
+0.2
+0.063
+0.128
+0.193 
+0.203
+(b) Turns/s
+0
+25
+50
+75
+78.62
+25.70
+8.13 
+5.68
+(c) P50 TTFT (s)
+0 300 600 900
+Time (s)
+0
+10
+20
+Cache Allocation (GiB)
+(d) SGLang w/ HiCache
+0
+60
+120
+Burst Start Burst End
+0 300 600 900
+Time (s)
+0
+10
+20
+(e) TideCache
+0
+60
+120
+Requests
+Burst Start Burst End
+SGLang SGLang w/ HiCache TideCache w/o Streaming TideCache
+Global-KV Bounded State Unassigned #Running Requests #Queueing Requests
+Figure 10: Qwen3.8-27B on GH200 under a shifting workload, with a burst at 300–600 s. (a) Overall P50 latency / token; (b) turns/s and
+(c) P50 TTFT for agent sessions. (d–e) Physical GPU capacity allocated to each cache component, including occupied and free space
+within its pool, alongside running and queueing request counts. Unassigned denotes pages outside both pools.
+as the workload shifts. TCP grows TideCache’s bounded-
+state allocation from about 5.6 to 17.6 GiB during the burst,
+then returns it to about 6.0 GiB as agent activity resumes.
+Roughly half of the GPU cache budget changes owners,
+making capacity available to the component under pressure.
+The static baselines reach their native 32-request running
+limit; HiCache’s burst queue peaks at 74 requests, compared
+with 15 for TideCache. Streaming further expands effective
+global-KV capacity for session prefixes: relative to the no-
+streaming variant, it increases completed turns from 174 to
+183 and reduces agent P50 TTFT from 8.13 to 5.68 s (30%).
+5.3 Ablation Study
+We examine the Transparent Cache Pool, sensitivity to the
+split ratio, and the implementation overhead in ablations.
+Standalone TCP Performance. Figure 11 isolates TCP
+by disabling host caching and layer-wise streaming, com-
+paring it with fixed partitions and UMP. Both TCP and
+UMP dynamically share GPU capacity; we test whether
+TCP matches UMP’s throughput while preserving existing
+cache interfaces. UMP’s HiCache integration was incom-
+plete in the evaluated revision, so we include it only in this
+GPU-only comparison. Each model uses three mixtures,
+with large/small fixed state : global-KV ratios of approx-
+imately 1.3/0.26 for Kimi K3 and 2.8/0.85 for GLM-5.3-
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 10
+0.5 × 14 1.0 × 10 1.5 × 6
+0.0
+0.5
+1.0
+Turns/s Speedup
+0.98
+1.14 
+1.02
+Kimi K3
+0.5 × 40 1.0 × 16 2.0 × 8
+N/A
+0.96
+N/A
+1.01
+N/A
+1.01
+GLM-5.3-Flash
+SGLang (Large Ratio) SGLang (Small Ratio) SGLang w/ UMP TideCache
+Figure 11: Dynamic cache partitioning on Kimi K3 and GLM-5.3-
+Flash. Turns/s is normalized to the better fixed partition; configu-
+rations denote req/s × concurrent sessions.
+2 3 4 5 6
+Split Ratio
+0
+100
+200
+P50 Latency / Token (ms)
+2 3 4 5 6
+Split Ratio
+0
+0.1
+Turns/s
+SGLang SGLang w/ HiCache TideCache
+Figure 12: Sensitivity to the state : global-KV split ratio on Kimi
+K3. Horizontal lines show TideCache starting from ratio 3.
+Flash. TCP starts from one allocation per model and adapts
+online. Across six points, it achieves 96.3–113.6% of the
+better fixed partition’s turns/s without per-mixture tuning.
+It matches UMP on Kimi K3, with 0–3.7% higher turns/s.
+N/A denotes GLM’s DSA backend, unsupported by UMP
+revision 25ce8063; TCP supports its existing layout.
+Sensitivity to Split Ratio. Figure 12 illustrates the base-
+line tuning used in Figure 9, sweeping the split ratio from 2
+to 6 on Kimi K3. SGLang w/ HiCache peaks at ratio 3 with
+67 completed turns, the setting used in the main comparison,
+versus 44–59 at the other tested ratios: allocating too little
+memory to state limits admission, while allocating too little
+to global-KV limits resident prefixes. The TideCache ref-
+erence completes 94 turns, 40% above even the best tested
+baseline, and has 29.5% lower overall P50 per-token la-
+tency at that starting ratio. Thus tuning the baseline’s fixed
+partition does not close the gap.
+System Overhead. Figure 13 compares median decode
+throughput over three runs per batch size, with the same
+GPU cache budget and SWA : global-KV split. The measure-
+ment includes the combined implementation on this path:
+transfer submission, page-table updates, and CUDA-graph
+coordination. At batch sizes both systems sustain, Tide-
+Cache’s decode-step time differs from SGLang w/ HiCache
+by −1.1% to +6.3%. The added capacity compensates for
+this cost: effective global-KV capacity rises from 148K to
+260K tokens, and the largest sustained batch grows from 16
+to 29. Peak decode throughput rises from 1.19K to 1.47K
+tokens/s, a 24% gain.
+6 RELATED WORK
+Hybrid Cache Management. Static partitioning fixes
+each cache component’s GPU budget at start-up. SGLang’s
+1 8 16 24 29
+Batch Size
+0.0
+0.5
+1.0
+1.5
+Decode Throughput (ktok/s)
+16
+29
+SGLang w/ HiCache TideCache
+Figure 13: Median decode throughput versus batch size on GPT-
+OSS-120B / GH200 with 8K-token contexts.
+Unified Memory Pool instead shares a byte buffer among
+subpools and compacts live slots by copying (SGLang Team,
+2026); vLLM’s Hybrid KV Cache Manager dynamically al-
+locates shared blocks to cache groups (vLLM Team, 2026).
+Jenga uses LCM-sized parent pages in a two-level allocator
+for heterogeneous caches (Zhang et al., 2025). These de-
+signs enable sharing through software-level cache layouts
+and mappings. vAttention first backed a contiguous vir-
+tual KV cache with physical pages on demand through the
+CUDA virtual memory API (Prabhu et al., 2025), and Prism
+remaps physical pages between models sharing a GPU (Yu
+et al., 2025). TideCache applies the same primitive across
+the cache components of one hybrid model, adds a region
+whose pages are shared by all global-attention layers, and
+drives the remapping from the admission queue.
+KV Cache Offloading. FlexGen schedules weights, ac-
+tivations and KV across GPU, CPU and disk (Sheng et al.,
+2023); ZeRO-Inference streams layer weights from CPU or
+NVMe to support large inference batches (DeepSpeed Team,
+2022). Pie swaps the KV of transformer layers between host
+and device so that the active set exceeds GPU memory (Xu
+et al., 2024); InfiniGen and HiSparse fetch only the KV
+that attention will actually read (Lee et al., 2024; Xie et al.,
+2026); SuperInfer rotates requests through the GPU and uses
+both transfer directions to keep latency bounded on super-
+chips (Yu et al., 2026). TideCache exploits hybrid structure:
+only global-attention layers hold context-proportional data,
+while bounded-state computation provides time to overlap
+its transfer. This makes per-step streaming affordable when
+decode provides sufficient computation.
+7 CONCLUSION
+We presented TideCache: the Transparent Cache Pool trans-
+parently repartitions HBM, the Cache Streamer overlaps
+layer-wise transfers with computation, and the Request
+Scheduler coordinates admission. Across seven model/-
+platform configurations on GB300 and GH200, it completes
+up to 2.04× as many agent turns, reduces overall P50 per-
+token latency by 20–59%, and improves agent P50 TTFT
+by 1.40–3.05× over SGLang with HiCache.
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 11
+REFERENCES
+anon8231489123. ShareGPT Vicuna unfiltered. Hugging
+Face dataset, 2023. URL https://huggingface.co/d
+atasets/anon8231489123/ShareGPT Vicuna unfil
+tered. ShareGPT V3 unfiltered cleaned split.json.
+Aubrey, K. Inside the NVIDIA Vera Rubin Platform: Six
+New Chips, One AI Supercomputer. NVIDIA Technical
+Blog, January 2026. URL https://developer.nvidia
+.com/blog/inside-the-nvidia-rubin-platform-s
+ix-new-chips-one-ai-supercomputer/. Published
+January 5, 2026. Accessed October 24, 2026.
+Aubrey, K. and Stam, N. Inside NVIDIA Blackwell Ul-
+tra: The Chip Powering the AI Factory Era. NVIDIA
+Technical Blog, August 2025. URL https://develo
+per.nvidia.com/blog/inside-nvidia-blackwell
+-ultra-the-chip-powering-the-ai-factory-era/
+.
+Published August 22, 2025. Accessed October 24, 2026.
+DeepSpeed Team. ZeRO-Inference: Democratizing mas-
+sive model inference. DeepSpeed Blog, September 2022.
+URL https://www.deepspeed.ai/2022/09/09/zero
+-inference.html.
+Evans, J., Andersch, M., Sethi, V., Brito, G., and Mehta,
+V. NVIDIA Grace Hopper Superchip Architecture In-
+Depth. NVIDIA Technical Blog, November 2022. URL
+https://developer.nvidia.com/blog/nvidia-gra
+ce-hopper-superchip-architecture-in-depth/.
+Published November 10, 2022. Accessed October 24,
+2026.
+Gu, A. and Dao, T. Mamba: Linear-time sequence modeling
+with selective state spaces, 2024. URL https://arxiv.
+org/abs/2312.00752.
+Huang, Z., Bao, K., Zhang, Y., Ouyang, J., and Pan, S.
+Unified Radix Cache: One tree for hybrid model prefix
+caching. LMSYS Org Blog. https://www.lmsys.org/
+blog/2026-08-11-unified-radix-cache/, August
+2026. Accessed: 2026-10-08.
+Kimi Team. Kimi Linear: An expressive, efficient attention
+architecture, 2025. URL https://arxiv.org/abs/25
+10.26692.
+Kimi Team. Kimi K3: Open frontier intelligence, 2026.
+URL https://arxiv.org/abs/2607.24653.
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Efficient
+memory management for large language model serving
+with pagedattention, 2023. URL https://arxiv.org/
+abs/2309.06180.
+Lee, W., Lee, J., Seo, J., and Sim, J. InfiniGen: Ef-
+ficient generative inference of large language models
+with dynamic KV cache management, 2024. URL
+https://arxiv.org/abs/2406.19707.
+Li, A., Liu, B., Han, B., Hu, B., Jing, B., Hu, B., Li, B.,
+Chen, C., Tang, C., Tian, C., Huang, C., Zhang, C., Liang,
+C., Qian, C., Tang, C., Wen, C., Fu, C., Wu, C., Zhang, C.,
+Peng, C., Wang, D., Zhang, D., Zhao, D., Jin, D., Zhu, D.,
+Zhang, D., Yuan, F., Zhao, F., Meng, F., Wu, F., Xu, F.,
+Fang, F., Wang, G., Yang, G., Zhao, H., Wang, H., Zhang,
+H., Zhang, H., Wang, H., Dai, H., Liu, H., Qian, H., Wu,
+H., Liu, H., Xu, H., Zhang, H., Liu, H., Zhang, H., Liu,
+H., Li, H., Ruan, H., Xiong, H., Zheng, H., Tang, H., Guo,
+J., Li, J., Liu, J., Wang, J., Liu, J., Shi, J., Wei, J., Yang, J.,
+Wang, J., Gao, J., Wang, J., Wu, J., Yang, J., Li, J., Huang,
+J., Sun, J., Chen, J., Tu, J., Liu, J., Mei, J., Xu, J., Zhou,
+J., Ou, J., Sipan, J., Fang, J., Zhang, K., Hu, K., Shi, K.,
+Xu, K., Tang, K., Chen, K., Mei, L., Chen, L., Liang, L.,
+Xu, L., Tang, L., Jiang, L., Fu, L., Zhang, L., Shi, L., Ma,
+L., Liu, L., Li, L., Zheng, L., Liu, L., Yu, L., Li, M., Zhu,
+M., Li, M., Gao, M., Sun, M., Yin, M., Zhang, M., Fan,
+M., Xu, N., Tang, P., Jiang, P., Zhao, P., Lin, P., Liu, P.,
+Zuo, Q., Zhao, Q., Cheng, Q., Cao, Q., Bao, Q., Cui, Q.,
+Yang, Q., Shi, Q., Huang, Q., Zhou, Q., Wan, Q., Zhao,
+R., Zheng, S., Wei, S., Zhang, S., Li, S., Li, S., Zhang,
+S., Bian, S., Yao, T., Xu, T., Wang, T., Guo, T., Wang, T.,
+Huang, T., Zhao, T., Yang, T., Hong, W., Gu, W., Lu, W.,
+Wu, W., Han, W., Li, W., Shen, W., Fang, W., Tang, W.,
+Shu, X., Shi, X., Yan, X., Zhang, X., Wan, X., Sun, X.,
+Zhao, X., Lu, X., Yang, X., Tang, X., Kong, X., Liu, X.,
+Xu, X., Sun, X., Han, X., Wang, X., Shen, X., Zhang, Y.,
+Hou, Y., Ren, Y., Zhao, Y., Chen, Y., Chen, Y., Cao, Y.,
+Zuo, Y., Chen, Y., Li, Y., Song, Y., Li, Y., Wang, Y., Sun,
+Y., Xiao, Y., Xu, Y., Liu, Y., Fang, Y., Gao, Y., Yu, Y.,
+Zhang, Y., Zhang, Y., He, Y., Lu, Y., Tian, Y., Li, Y., Fu,
+Y., Xu, Z., Huan, Z., Zhang, Z., Gui, Z., Huang, Z., Ma,
+Z., Pan, Z., Qu, Z., Zhu, Z., Fan, Z., Huangfu, Z., Wang,
+Z., Zhang, Z., Liu, Z., Zhou, Z., Lin, Z., Zeng, Z., Wang,
+Z., Wang, Z., Liu, Z., Xuan, Z., Cheng, Z., Wen, Z., and
+Tang, Z. Ling and ring 2.6 technical report: Efficient
+and instant agentic intelligence at trillion-parameter scale,
+2026. URL https://arxiv.org/abs/2606.15079.
+Lin, C., Han, Z., Zhang, C., Yang, Y., Yang, F., Chen, C.,
+and Qiu, L. Parrot: Efficient serving of LLM-based
+applications with semantic variable. In 18th USENIX
+Symposium on Operating Systems Design and Implemen-
+tation (OSDI 24), pp. 929–945, 2024. URL https:
+//www.usenix.org/conference/osdi24/present
+ation/lin-chaofan.
+NVIDIA. CUDA runtime API: Memory management,
+2026a. URL https://docs.nvidia.com/cuda/c
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 12
+uda-runtime-api/group CUDART MEMORY.html. cu-
+daMemcpyBatchAsync; accessed October 30, 2026.
+NVIDIA. CUDA driver API: Virtual memory management,
+2026b. URL https://docs.nvidia.com/cuda/c
+uda-driver-api/group 
+CUDA VA.html. Accessed
+October 30, 2026.
+OpenAI. gpt-oss-120b & gpt-oss-20b model card, 2025.
+URL https://arxiv.org/abs/2508.10925.
+Peng, H., Kasai, J., Pappas, N., Yogatama, D., Wu, Z., Kong,
+L., Schwartz, R., and Smith, N. A. ABC: Attention with
+bounded-memory control. In Proceedings of the 60th
+Annual Meeting of the Association for Computational
+Linguistics (ACL), 2022.
+Prabhu, R., Nayak, A., Mohan, J., Ramjee, R., and Panwar,
+A. vAttention: Dynamic memory management for serv-
+ing LLMs without PagedAttention. In Proceedings of the
+30th ACM International Conference on Architectural Sup-
+port for Programming Languages and Operating Systems
+(ASPLOS), 2025.
+Qiu, Z., Wang, Z., Li, X., Li, Y., et al. On the design of
+Qwen3.8-Next architecture: Evaluation, efficiency, and
+training stability, 2026. URL https://arxiv.org/ab
+s/2608.30320.
+Qwen Team. Qwen3.8-Max: A new bar for coding and
+cowork, August 2026. URL https://qwen.ai/blog?i
+d=qwen3.8.
+SemiAnalysis. CC Traces—Weka, With Subagents, v7.
+Hugging Face dataset, June 2026. URL https://hugg
+ingface.co/datasets/semianalysisai/cc-trace
+s-weka-062126. June 21, 2026 release.
+SGLang Contributors. Unified memory pool compatibility
+checks. SGLang source code, revision 25ce8063, 2026.
+URL https://github.com/sgl-project/sglang/bl
+ob/25ce8063f7dbe444c4e24c562f31f86268e05a23/
+python/sglang/srt/arg groups/kv cache hook.py.
+Accessed 2026-10-31.
+SGLang Team. Unified memory pool for hybrid models.
+SGLang GitHub repository, revision 25ce8063, 2026.
+URL https://github.com/sgl-project/sglang/
+blob/25ce8063f7dbe444c4e24c562f31f86268e05a2
+3/python/sglang/srt/mem cache/unified memor
+y pool.py.
+Sheng, Y., Zheng, L., Yuan, B., Li, Z., Ryabinin, M., Fu,
+D. Y., Xie, Z., Chen, B., Barrett, C., Gonzalez, J. E.,
+Liang, P., R´e, C., Stoica, I., and Zhang, C. Flexgen: High-
+throughput generative inference of large language models
+with a single gpu, 2023. URL https://arxiv.org/ab
+s/2303.06865.
+vLLM Contributors. SupportsHMA: Hybrid memory allo-
+cator connector interface. vLLM source code, revision
+94a29d3, 2026. URL https://github.com/vllm-pro
+ject/vllm/blob/94a29d316e8c1d6dcf6ff75645c2e
+61c7e3c83fd/vllm/distributed/kv transfer/kv c
+onnector/v1/base.py. Accessed 2026-10-25.
+vLLM Team. Hybrid KV cache manager. vLLM Design
+Documentation, 2026. URL https://docs.vllm.ai
+/en/latest/design/hybrid kv cache manager/
+.
+Implementation audited at revision 94a29d3; accessed
+2026-10-25.
+vLLM Team and Inferact. vLLM x AgentX: Optimizing for
+real-world agentic serving. vLLM Blog, September 2026.
+URL https://vllm.ai/blog/2026-09-08-vllm-age
+ntx. Accessed 2026-10-26.
+Xiang, Y., Li, X., Qian, K., Zhang, Y., Yu, W., Zhai, E., Jin,
+X., and Zhou, J. ServeGen: Workload characterization
+and generation of large language model serving in produc-
+tion. In 23rd USENIX Symposium on Networked Systems
+Design and Implementation (NSDI 26), pp. 1845–1859,
+2026. URL https://www.usenix.org/conference/
+nsdi26/presentation/xiang-servegen.
+Xie, Z. SGLang HiCache: Fast hierarchical KV caching
+with your favorite storage backends. LMSYS Org Blog,
+September 2025. URL https://www.lmsys.org/blog
+/2025-09-10-sglang-hicache/.
+Xie, Z., Huang, Z., Huang, T., Xu, Z., Ma, R., and
+Kozyrakis, C. HiSparse: Scaling sparse-attention de-
+coding with hierarchical KV cache management, 2026.
+URL https://arxiv.org/abs/2608.07009.
+Xu, Y., Mao, Z., Mo, X., Liu, S., and Stoica, I. Pie: Pooling
+CPU memory for LLM inference, 2024. URL https:
+//arxiv.org/abs/2411.09317.
+Yang, S., Kautz, J., and Hatamizadeh, A. Gated delta net-
+works: Improving Mamba2 with delta rule, 2025. URL
+https://arxiv.org/abs/2412.06464.
+Yu, J., Hu, M., Lin, Z., and Zhang, M. SuperInfer: SLO-
+aware rotary scheduling and memory management for
+LLM inference on superchips, 2026. URL https://ar
+xiv.org/abs/2601.20309.
+Yu, S., Xing, J., Qiao, Y., Han, M., Li, Y., Zhao, Y., Zhou,
+Y., Stoica, I., and Netravali, R. Prism: Unleashing GPU
+sharing for cost-efficient multi-LLM serving, 2025.
+Z.ai. GLM-5.3-Flash: Frontier intelligence, flash cost. ht
+tps://z.ai/blog/glm-5.3-flash
+, 2026. Accessed:
+2026-10-08.
+
+TideCache: Efficient Hybrid LLM Serving with Transparent Cache Management and Layer-Wise Streaming 13
+Zhang, C., Du, K., Liu, S., Kwon, W., Mo, X., Wang, Y.,
+Liu, X., You, K., Li, Z., Long, M., Zhai, J., Gonzalez,
+J., and Stoica, I. Jenga: Effective memory management
+for serving LLM with heterogeneity, 2025. URL https:
+//arxiv.org/abs/2503.18292.
+Zhang, Y. and SGLang Team. Unified memory in SGLang:
+1.9× as many prefixes retained, 37.9% less time for re-
+turning requests. SGLang Blog, 2026. URL https:
+//www.sglang.io/blog/unified-memory. Accessed
+2026-10-29.
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Bar-
+rett, C., and Sheng, Y. Sglang: Efficient execution
+of structured language model programs, 2024. URL
+https://arxiv.org/abs/2312.07104.
+AI USAGE DISCLOSURE
+We used OpenAI Codex interactively to assist with liter-
+ature discovery and source checking, manuscript drafting
+and revision, terminology and presentation choices, and
+figure design. Codex also assisted in writing and modify-
+ing plotting and data-analysis scripts, inspecting recorded
+experimental results, and checking consistency between fig-
+ures and reported metrics. This assistance was iterative and
+guided by the authors, covering multiple manuscript sec-
+tions and evaluation figures. AI assistance did not extend to
+system implementation, experiment design or execution, or
+workload construction. The authors retain full responsibility
+for the research claims, experimental methodology, reported
+results, citations, and final manuscript.
